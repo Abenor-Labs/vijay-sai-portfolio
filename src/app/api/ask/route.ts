@@ -16,11 +16,12 @@ export const dynamic = "force-dynamic";
 
 const BASE_URL = process.env.LLM_BASE_URL || "https://openrouter.ai/api/v1";
 const API_KEY = process.env.LLM_API_KEY || "";
-const MODELS = (process.env.LLM_MODELS || "google/gemma-4-31b-it:free,nvidia/nemotron-3.5-lightning:free")
+const MODELS = (process.env.LLM_MODELS || "nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free")
   .split(",").map((m) => m.trim()).filter(Boolean);
 const SITE_URL = process.env.SITE_URL || "http://localhost:3000";
 
 const MAX_Q = 300;
+const FIRST_TOKEN_MS = 12_000;
 const RATE = { windowMs: 60_000, max: 6 };
 
 // best-effort in-memory state (per server instance)
@@ -96,7 +97,8 @@ export async function POST(req: Request) {
       },
       body: JSON.stringify({
         model: MODELS[0],
-        models: MODELS, // OpenRouter falls through this list if a model is unavailable
+        models: MODELS.slice(0, 3), // OpenRouter falls through this list if a model is rate-limited/unavailable
+        reasoning: { enabled: false }, // answers must stream immediately; no hidden "thinking" tokens
         stream: true,
         temperature: 0.2,
         max_tokens: 260,
@@ -105,7 +107,7 @@ export async function POST(req: Request) {
           { role: "user", content: `Sources:\n${sourcesBlock(hits)}\n\nQuestion: ${question}` },
         ],
       }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(45_000),
     });
   } catch {
     return fallback("upstream_unreachable");
@@ -115,7 +117,7 @@ export async function POST(req: Request) {
     return fallback(upstream.status === 429 ? "quota" : `upstream_${upstream.status}`);
   }
 
-  // SSE (OpenAI format) -> plain text stream
+  // SSE (OpenAI format) -> plain text. Parse incrementally.
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
@@ -123,34 +125,60 @@ export async function POST(req: Request) {
   let full = "";
   let buffer = "";
 
+  /** Read until at least one content delta (or end). Returns new text, or null when the stream ended. */
+  async function nextText(): Promise<string | null> {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return null;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      let out = "";
+      for (const line of lines) {
+        if (line.startsWith(":")) continue; // OpenRouter keep-alive comment
+        const data = line.replace(/^data:\s*/, "").trim();
+        if (!data || data === "[DONE]") continue;
+        try {
+          const json = JSON.parse(data);
+          if (json.model) model = json.model;
+          out += json.choices?.[0]?.delta?.content ?? "";
+        } catch {
+          /* partial line */
+        }
+      }
+      if (out) return out;
+    }
+  }
+
+  // Wait for the first real words before answering, so a stalled/queued model falls back instead of hanging.
+  let first: string | null;
+  try {
+    first = await Promise.race([
+      nextText(),
+      new Promise<null>((_, rej) => setTimeout(() => rej(new Error("first_token_timeout")), FIRST_TOKEN_MS)),
+    ]);
+  } catch {
+    reader.cancel().catch(() => {});
+    return fallback("slow_model");
+  }
+  if (!first) return fallback("empty_answer");
+  full = first;
+
   const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(first!));
+    },
     async pull(controller) {
       try {
-        const { value, done } = await reader.read();
-        if (done) {
+        const text = await nextText();
+        if (text === null) {
           if (full.trim()) cache.set(key, { text: full, model });
           if (cache.size > 300) cache.delete(cache.keys().next().value!);
           controller.close();
           return;
         }
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          const data = line.replace(/^data:\s*/, "").trim();
-          if (!data || data === "[DONE]" || line.startsWith(":")) continue;
-          try {
-            const json = JSON.parse(data);
-            if (json.model) model = json.model;
-            const delta: string = json.choices?.[0]?.delta?.content ?? "";
-            if (delta) {
-              full += delta;
-              controller.enqueue(encoder.encode(delta));
-            }
-          } catch {
-            /* partial or non-JSON keep-alive line */
-          }
-        }
+        full += text;
+        controller.enqueue(encoder.encode(text));
       } catch (err) {
         controller.error(err);
       }
