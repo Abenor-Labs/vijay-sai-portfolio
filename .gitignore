@@ -16,3 +16,8 @@ next-env.d.ts
 _legacy-static/
 assets-src/
 /Nuni_V_Vijay_Sai_AI_Engineer_Resume.pdf
+
+# vercel
+.vercel
+
+.vercel
